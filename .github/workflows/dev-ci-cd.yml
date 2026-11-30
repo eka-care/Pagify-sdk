@@ -6,6 +6,234 @@ on:
       - pagify-dev-*
 
 jobs:
+  secret-scan:
+    runs-on: [dev-spot-ec2-runner-arm64]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout the branch (latest commit + its parent)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: iam role for the github runner
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::607765814920:role/github-runner-role
+          role-session-name: runner-role
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Gitleaks config (passwords, tokens, API keys, secrets)
+        run: |
+          cat > "$RUNNER_TEMP/gitleaks.toml" <<'EOF'
+          [extend]
+          useDefault = true
+          disabledRules = ["generic-api-key"]
+
+          [[rules]]
+          id = "hardcoded-secret-quoted"
+          description = "Password, token, API key or secret written in the file"
+          regex = '''(?i)[\w.-]{0,30}(?:passw(?:or)?d|pwd|secret|token|api[_.-]?key|access[_.-]?key|auth[_.-]?key|private[_.-]?key|client[_.-]?secret|credentials?)[\w.-]{0,20}['"]?\s*(?:=|:|=>|:=)\s*['"`]([^'"`\s]{6,150})['"`]'''
+          secretGroup = 1
+          keywords = ["pass", "pwd", "secret", "token", "api", "access", "auth", "private", "client", "credential"]
+
+          [[rules]]
+          id = "hardcoded-secret-unquoted"
+          description = "Password, token, API key or secret written in the file"
+          regex = '''(?i)[\w.-]{0,30}(?:passw(?:or)?d|pwd|secret|token|api[_.-]?key|access[_.-]?key|auth[_.-]?key|private[_.-]?key|client[_.-]?secret|credentials?)[\w.-]{0,20}\s*(?:=|:)\s*([^\s'"`()\[\]{},;]{6,150})\s*$'''
+          secretGroup = 1
+          keywords = ["pass", "pwd", "secret", "token", "api", "access", "auth", "private", "client", "credential"]
+
+          [allowlist]
+          description = "Not secrets: env references, placeholders, names, plain values"
+          regexes = [
+            '''(?i)(^\$|\$\{|\$\(|env|\{\{|%\(|secrets\.|vars\.|<)''',
+            '''(?i)(example|sample|changeme|placeholder|dummy|fake|mock|stub|test|local|demo|xxxx|your[_-])''',
+            '''^(dev|prod|staging|beta)/''',
+            '''^arn:aws:''',
+            '''(?i)^x-[a-z-]+$''',
+            '''(?i)^(true|false|null|none|bearer|basic)$''',
+            '''^[\d_]+$''',
+            '''^[A-Z][A-Z0-9_]+$''',
+          ]
+          EOF
+
+      - name: Gitleaks - files in this branch (blocks)
+        run: |
+          set -o pipefail
+          GL="$RUNNER_TEMP/gl"; mkdir -p "$GL"; chmod 777 "$GL"
+          mkdir -p "$RUNNER_TEMP/src"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/src"
+          [ -f .gitleaksignore ] && cp .gitleaksignore "$RUNNER_TEMP/src/"
+          docker run --rm --network none -v "$RUNNER_TEMP/gitleaks.toml:/gitleaks.toml:ro" -v "$RUNNER_TEMP/src:/src" -v "$GL:/out" \
+            607765814920.dkr.ecr.ap-south-1.amazonaws.com/tools/gitleaks@sha256:aab064c7fe0d0dc9994f83456079057571ecb42e0ce6b37f20b6c5511005bf77 \
+            dir /src --redact --verbose --no-banner --config /gitleaks.toml \
+            --report-format json --report-path /out/files.json \
+            2>&1 | tee gitleaks.txt
+
+      - name: Gitleaks - latest commit (blocks)
+        if: always()
+        run: |
+          set -o pipefail
+          GL="$RUNNER_TEMP/gl"; mkdir -p "$GL"; chmod 777 "$GL"
+          echo "Scanning latest commit: $(git rev-parse HEAD)"
+          docker run --rm --network none -v "$RUNNER_TEMP/gitleaks.toml:/gitleaks.toml:ro" -v "$PWD:/repo" -v "$GL:/out" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            607765814920.dkr.ecr.ap-south-1.amazonaws.com/tools/gitleaks@sha256:aab064c7fe0d0dc9994f83456079057571ecb42e0ce6b37f20b6c5511005bf77 \
+            git /repo --redact --verbose --no-banner --config /gitleaks.toml --log-opts="-1 HEAD" \
+            --report-format json --report-path /out/commit.json \
+            2>&1 | tee -a gitleaks.txt
+
+      - name: Gitleaks report
+        if: always()
+        run: |
+          GL="$RUNNER_TEMP/gl"
+          F="$GL/files.json"; C="$GL/commit.json"
+          n(){ [ -f "$1" ] && jq length "$1" || echo 0; }
+          stat(){ [ ! -f "$1" ] && echo "⚪ Not run" || { [ "$(jq length "$1")" -eq 0 ] && echo "✅ Passed" || echo "🔴 Failed"; }; }
+          total=$(( $(n "$F") + $(n "$C") ))
+          row='"| \(.n) | \(.RuleID) | `\(.File | sub("^/src/";""))` | \(.StartLine) |"'
+          {
+            echo "# 🔑 Gitleaks secret scan"
+            echo
+            if [ "$total" -gt 0 ]; then
+              echo '> [!CAUTION]'
+              echo "> **Deploy blocked: $total secret(s) found.**"
+            else
+              echo '> [!NOTE]'
+              echo '> **No secrets found.**'
+            fi
+            echo
+            echo "| Scan | Status | Secrets |"
+            echo "|---|---|---|"
+            echo "| Files in this branch | $(stat "$F") | $(n "$F") |"
+            echo "| Latest commit | $(stat "$C") | $(n "$C") |"
+            echo
+            for s in "$F|Files in this branch" "$C|Latest commit"; do
+              f="${s%%|*}"; t="${s#*|}"
+              [ -f "$f" ] || continue
+              if [ "$(jq length "$f")" -eq 0 ]; then
+                echo "## ✅ $t: no secrets found"
+              else
+                echo "## 🔴 $t: $(jq length "$f") secret(s) found"
+                echo
+                echo "| # | Secret type | File | Line |"
+                echo "|---|---|---|---|"
+                jq -r "to_entries | map(.value + {n: (.key+1)}) | .[] | $row" "$f"
+              fi
+              echo
+            done
+            if [ "$total" -gt 0 ]; then
+              echo '> [!WARNING]'
+              echo '> Rotate the key, move it to AWS Secrets Manager or an env var, then remove it from the file.'
+              echo '> For a false positive, add its fingerprint (`file:rule:line`) to `.gitleaksignore`.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smithy — send Gitleaks report
+        if: always()
+        env:
+          SMITHY_URL: ${{ vars.SMITHY_URL }}
+          SMITHY_INSTANCE: ${{ vars.SMITHY_INSTANCE }}
+        run: |
+          # Merge the two scan reports into one file for Smithy
+          set -- $(ls "$RUNNER_TEMP"/gl/files.json "$RUNNER_TEMP"/gl/commit.json 2>/dev/null)
+          [ $# -gt 0 ] && jq -s 'add' "$@" > gitleaks.json
+          # Send one report to Smithy (never fails the job)
+          push() {  # push trivy|gitleaks FILE
+            if [ -z "$SMITHY_URL" ] || [ -z "$SMITHY_INSTANCE" ]; then
+              echo "::notice::SMITHY_URL / SMITHY_INSTANCE variables are not set: report not sent"; return 0
+            fi
+            [ -s "$2" ] || { echo "::notice::$2 is missing or empty: report not sent"; return 0; }
+            token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$SMITHY_URL" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+            [ -n "$token" ] || { echo "::warning::could not get a GitHub token for Smithy"; return 0; }
+            gzip -c "$2" | curl -sS --max-time 60 --fail-with-body -X POST \
+              -H "Authorization: Bearer $token" -H "Content-Encoding: gzip" -H "Content-Type: application/json" \
+              --data-binary @- "$SMITHY_URL/api/v1/instances/$SMITHY_INSTANCE/push/$1?stage=dev" \
+              && echo && echo "Sent $2 to Smithy" \
+              || echo "::warning::Smithy did not accept $2 (see the answer above)"
+          }
+          push gitleaks gitleaks.json
+
+  trivy-scan:
+    runs-on: [dev-spot-ec2-runner-arm64]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout the branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: iam role for the github runner (Trivy DB from S3)
+        uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::607765814920:role/github-runner-role
+          role-session-name: runner-role
+          aws-region: ap-south-1
+
+      - name: Trivy — repo scan (dependencies in this branch)
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TRIVY_DB_S3: ${{ vars.TRIVY_DB_S3_DEV || 's3://m-devops-staging-s3/trivy-db/trivy-db.tar.gz' }}
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+          TRIVY_SKIP_DB_UPDATE: true
+        run: |
+          set -o pipefail
+          mkdir -p "$TRIVY_CACHE_DIR"
+          aws s3 cp "$TRIVY_DB_S3" "$RUNNER_TEMP/trivy-db.tar.gz" --no-progress
+          tar -xzf "$RUNNER_TEMP/trivy-db.tar.gz" -C "$TRIVY_CACHE_DIR"
+          trivy version
+          IGN=""; [ -f .trivyignore.yaml ] && IGN="--ignorefile .trivyignore.yaml"; [ -f .trivyignore ] && IGN="--ignorefile .trivyignore"
+          trivy fs --skip-version-check $IGN --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed \
+            --format json --output trivy-fs.json --exit-code 0 .
+          n=$(jq '[.Results[]?.Vulnerabilities[]?] | length' trivy-fs.json)
+          {
+            echo "# 🛡️ Trivy repo scan"
+            if [ "$n" -eq 0 ]; then
+              echo "## ✅ No CRITICAL/HIGH vulnerabilities with a fix"
+            else
+              echo "## 🔴 $n CRITICAL/HIGH vulnerabilities with a fix"
+              echo "| Severity | CVE | Package | Installed | Fixed | Where |"
+              echo "|---|---|---|---|---|---|"
+              jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? | "| \(.Severity) | \(.VulnerabilityID) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion) | `\($t)` |"' trivy-fs.json | sort -u
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$n" -eq 0 ] || { echo "::error::Trivy found $n CRITICAL/HIGH vulnerabilities with a fix"; exit 1; }
+
+      - name: Smithy — send Trivy report
+        if: always()
+        env:
+          SMITHY_URL: ${{ vars.SMITHY_URL }}
+          SMITHY_INSTANCE: ${{ vars.SMITHY_INSTANCE }}
+        run: |
+          # Send one report to Smithy (never fails the job)
+          push() {  # push trivy|gitleaks FILE
+            if [ -z "$SMITHY_URL" ] || [ -z "$SMITHY_INSTANCE" ]; then
+              echo "::notice::SMITHY_URL / SMITHY_INSTANCE variables are not set: report not sent"; return 0
+            fi
+            [ -s "$2" ] || { echo "::notice::$2 is missing or empty: report not sent"; return 0; }
+            token=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$SMITHY_URL" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+            [ -n "$token" ] || { echo "::warning::could not get a GitHub token for Smithy"; return 0; }
+            gzip -c "$2" | curl -sS --max-time 60 --fail-with-body -X POST \
+              -H "Authorization: Bearer $token" -H "Content-Encoding: gzip" -H "Content-Type: application/json" \
+              --data-binary @- "$SMITHY_URL/api/v1/instances/$SMITHY_INSTANCE/push/$1?stage=dev" \
+              && echo && echo "Sent $2 to Smithy" \
+              || echo "::warning::Smithy did not accept $2 (see the answer above)"
+          }
+          push trivy trivy-fs.json
+
   build-and-deploy:
     runs-on: ubuntu-latest
     permissions:
